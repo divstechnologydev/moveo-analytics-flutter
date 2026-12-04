@@ -34,7 +34,12 @@ void main() {
     await settle(const Duration(milliseconds: 700));
     expect(h.server.eventRequests, isEmpty);
 
-    await until(() => h.server.eventRequests.isNotEmpty, reason: "a flush");
+    // Due 300 ms from here; a flush much later than the interval fails.
+    await until(
+      () => h.server.eventRequests.isNotEmpty,
+      within: const Duration(milliseconds: 1500),
+      reason: "a flush soon after the 1 second interval",
+    );
     expect(h.server.eventBatchSizes, [4]);
   });
 

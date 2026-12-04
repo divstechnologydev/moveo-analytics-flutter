@@ -20,8 +20,7 @@ void main() {
     expect(noModel.status, "invalid_model_id");
 
     await settle();
-    expect(h.server.predictRequests, isEmpty);
-    expect(h.server.latencyRequests, isEmpty);
+    expect(h.server.requests, isEmpty);
   });
 
   test('predict sends the buffered events, the session and the token, and returns the prediction',
