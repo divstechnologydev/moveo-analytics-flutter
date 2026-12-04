@@ -1,3 +1,12 @@
+## 1.1.0
+Remote Config: the library fetches its organization's Remote Config at `initialize` and obeys it without an app release. It can be turned off with `initialize(token, remoteConfigEnabled: false)`.
+
+New setters: `setPredictTimeout`, `setMaxBufferSize`, `setFlushInterval`, `setLogging`.
+
+Behaviour changes for apps that set nothing: the default predict timeout is 500 ms (was 5 seconds) and the default flush interval is 10 seconds (was 150 ms). See "Upgrading to 1.1.0" in the README.
+
+The version number jumps from 0.0.15 to 1.1.0 to match the Moveo One iOS and Android libraries that support Remote Config. No code changes are needed to upgrade.
+
 ## 0.0.15
 Prediction api added
 
