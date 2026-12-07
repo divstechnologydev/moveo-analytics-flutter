@@ -150,10 +150,11 @@ packages:
   moveoone_flutter:
     dependency: "direct main"
     description:
-      path: ".."
-      relative: true
-    source: path
-    version: "0.0.15"
+      name: moveoone_flutter
+      sha256: "05a97b20f0dc965ed71b7ddf471dabc25cbe56efe973d5a2a9393009acd41283"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.1.0"
   path:
     dependency: transitive
     description:
