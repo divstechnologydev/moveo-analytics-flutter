@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'constants.dart';
+import 'effective_values.dart';
 import 'moveo_one_entity.dart';
 import 'moveo_one_data.dart';
 import 'prediction_result.dart';
+import 'remote_config.dart';
 
 class MoveoOne {
   static const String tag = "MOVEO_ONE";
@@ -14,37 +17,176 @@ class MoveoOne {
   static final MoveoOne _instance = MoveoOne._internal();
   factory MoveoOne() => _instance;
 
+  /// Builds a separate instance that sends its requests to the given
+  /// addresses, for the library's own tests. Apps use `MoveoOne()`.
+  @visibleForTesting
+  MoveoOne.forTesting({
+    required String eventServiceEndpoint,
+    required String dolphinBaseUrl,
+    Duration remoteConfigRetryDelay = _defaultRemoteConfigRetryDelay,
+    Duration remoteConfigFetchTimeout = _defaultRemoteConfigFetchTimeout,
+    void Function(String line)? logSink,
+  }) : this._internal(
+         eventServiceEndpoint: eventServiceEndpoint,
+         dolphinUrl: dolphinBaseUrl,
+         remoteConfigRetryDelay: remoteConfigRetryDelay,
+         remoteConfigFetchTimeout: remoteConfigFetchTimeout,
+         logSink: logSink,
+       );
+
+  static const Duration _defaultRemoteConfigRetryDelay = Duration(seconds: 5);
+  static const Duration _defaultRemoteConfigFetchTimeout = Duration(
+    seconds: 10,
+  );
+
+  final String _eventServiceEndpoint;
+  final String _dolphinBaseUrl;
+  final Duration _remoteConfigRetryDelay;
+  final Duration _remoteConfigFetchTimeout;
+  final void Function(String line)? _logSink;
+
   final List<MoveoOneEntity> _buffer = [];
   Timer? _flushTimer;
-  final int _maxThreshold = 500;
-  final Duration _flushInterval = const Duration(milliseconds: 150);
 
-  String _token = "";
-  bool _logging = false;
+  // The token, the values set in code and the fetched Remote Config.
+  final EffectiveValues _values = EffectiveValues();
+
   bool _started = false;
   String _context = "";
   String _sessionId = "";
   bool _customPush = false;
   Map<String, String> _metadata = {};
   Map<String, String> _additionalMeta = {};
-  bool _calculateLatency = true;
 
+  MoveoOne._internal({
+    String eventServiceEndpoint = apiEndpoint,
+    String dolphinUrl = dolphinBaseUrl,
+    Duration remoteConfigRetryDelay = _defaultRemoteConfigRetryDelay,
+    Duration remoteConfigFetchTimeout = _defaultRemoteConfigFetchTimeout,
+    void Function(String line)? logSink,
+  }) : _eventServiceEndpoint = eventServiceEndpoint,
+       _dolphinBaseUrl = dolphinUrl,
+       _remoteConfigRetryDelay = remoteConfigRetryDelay,
+       _remoteConfigFetchTimeout = remoteConfigFetchTimeout,
+       _logSink = logSink;
 
-  MoveoOne._internal();
-
-  // Initialize MoveoOne with an API token
-  void initialize(String token) {
-    _token = token;
+  /// Initializes MoveoOne with an API token.
+  ///
+  /// Unless [remoteConfigEnabled] is false, the library fetches the
+  /// organization's Remote Config in the background and obeys it. This call
+  /// never waits for that request.
+  void initialize(String token, {bool remoteConfigEnabled = true}) {
+    final dropped = _values.use(token, remoteConfigEnabled);
     _log("Initialized");
+    if (!remoteConfigEnabled) {
+      _log("Remote Config is off");
+    }
+    if (dropped) {
+      _log("Remote Config dropped");
+      _logEffectiveValues();
+    }
+    if (token.trim().isNotEmpty && _values.awaitsRemoteConfig(token)) {
+      _fetchRemoteConfig(token, mayRetry: true);
+    }
   }
 
+  // Fetches the Remote Config for [token] without anything waiting for it.
+  // Never throws, now or later.
+  Future<void> _fetchRemoteConfig(String token, {required bool mayRetry}) async {
+    try {
+      final result = await fetchRemoteConfig(
+        _eventServiceEndpoint,
+        token,
+        _remoteConfigFetchTimeout,
+      );
+      final remoteConfig = result.remoteConfig;
+      if (remoteConfig == null) {
+        _log("Remote Config fetch failed: ${result.failure}");
+        if (mayRetry && result.mayPassOnRetry) {
+          Timer(_remoteConfigRetryDelay, () {
+            // Not if the token changed, Remote Config was turned off, or the
+            // values arrived meanwhile. The retry is not itself retried.
+            if (_values.awaitsRemoteConfig(token)) {
+              _fetchRemoteConfig(token, mayRetry: false);
+            }
+          });
+        }
+        return;
+      }
+      // One fetched for a token no longer in use is discarded.
+      if (_values.apply(remoteConfig, token)) {
+        _log("Remote Config version ${remoteConfig.version} received");
+        _logEffectiveValues();
+      }
+    } catch (e) {
+      _log("Remote Config fetch failed: $e");
+    }
+  }
 
+  void _logEffectiveValues() {
+    if (!_values.loggingEnabled) {
+      return;
+    }
+    for (final line in _values.logDescription()) {
+      _log(line);
+    }
+  }
 
   bool isCustomFlush() => _customPush;
 
-  // Enable or disable latency calculation
+  /// Enables or disables latency calculation. Enabled by default.
+  ///
+  /// A value set in Remote Config overrides this one.
   void calculateLatency(bool enabled) {
-    _calculateLatency = enabled;
+    _values.setLatencyTrackingOption(enabled);
+    _logEffectiveValues();
+  }
+
+  /// Enables or disables the library's log output. Disabled by default.
+  ///
+  /// A value set in Remote Config overrides this one.
+  void setLogging(bool enabled) {
+    _values.setLoggingOption(enabled);
+    _logEffectiveValues();
+  }
+
+  /// Sets how long buffered events wait before they are sent, in whole
+  /// seconds. 10 by default. Applies from the next time the flush timer is
+  /// scheduled.
+  ///
+  /// A value set in Remote Config overrides this one.
+  void setFlushInterval(int seconds) {
+    _values.setFlushIntervalOption(seconds);
+    _logEffectiveValues();
+  }
+
+  /// Sets how long a prediction request may take before `predict` reports a
+  /// timeout, in milliseconds. 500 by default. A value outside 100 to 5000 is
+  /// clamped to the nearest limit.
+  ///
+  /// A value set in Remote Config overrides this one.
+  void setPredictTimeout(int timeoutMs) {
+    final applied = _values.setPredictTimeoutOption(timeoutMs);
+    if (applied != timeoutMs) {
+      _log(
+        "predict timeout: requested $timeoutMs ms is outside the allowed range, applied $applied ms",
+      );
+    }
+    _logEffectiveValues();
+  }
+
+  /// Sets the number of buffered events at which a flush is forced. 500 by
+  /// default. A value outside 10 to 5000 is clamped to the nearest limit.
+  ///
+  /// A value set in Remote Config overrides this one.
+  void setMaxBufferSize(int size) {
+    final applied = _values.setMaxBufferSizeOption(size);
+    if (applied != size) {
+      _log(
+        "max buffer size: requested $size events is outside the allowed range, applied $applied events",
+      );
+    }
+    _logEffectiveValues();
   }
 
   // Start tracking session
@@ -160,6 +302,10 @@ class MoveoOne {
   Future<PredictionResult> predict(String modelId) async {
     // Record start time for latency calculation
     final startTime = DateTime.now().millisecondsSinceEpoch;
+    // The token, the timeout and the Remote Config version this call runs
+    // under, taken together: a Remote Config arriving during the call changes
+    // none of them.
+    final forThisCall = _values.forOnePredict();
     // Validate model ID
     if (modelId.trim().isEmpty) {
       return PredictionResult(
@@ -170,7 +316,7 @@ class MoveoOne {
     }
 
     // Check if token is available
-    if (_token.trim().isEmpty) {
+    if (forThisCall.token.trim().isEmpty) {
       return PredictionResult(
         success: false,
         status: 'not_initialized',
@@ -188,13 +334,15 @@ class MoveoOne {
     }
     
     try {
-      const timeoutDuration = Duration(seconds: 5);
-      final uri = Uri.parse('${dolphinBaseUrl}/api/models/${Uri.encodeComponent(modelId)}/predict');
+      final timeoutDuration = Duration(
+        milliseconds: forThisCall.predictTimeoutMs,
+      );
+      final uri = Uri.parse('$_dolphinBaseUrl/api/models/${Uri.encodeComponent(modelId)}/predict');
       
       final response = await http.post(
         uri,
         headers: {
-          'Authorization': _token,
+          'Authorization': forThisCall.token,
           'Content-Type': 'application/json',
         },
         body: jsonEncode({
@@ -216,9 +364,7 @@ class MoveoOne {
           );
           
           // Send latency data for pending response
-          if (_calculateLatency) {
-            _sendLatencyDataAsync(modelId, startTime, false, 'pending');
-          }
+          _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'pending');
           
           return result;
         } catch (e) {
@@ -229,9 +375,7 @@ class MoveoOne {
           );
           
           // Send latency data for pending response
-          if (_calculateLatency) {
-            _sendLatencyDataAsync(modelId, startTime, false, 'pending');
-          }
+          _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'pending');
           
           return result;
         }
@@ -250,9 +394,7 @@ class MoveoOne {
             );
             
             // Send latency data asynchronously after returning result
-            if (_calculateLatency) {
-              _sendLatencyDataAsync(modelId, startTime, true, null);
-            }
+            _sendLatencyDataAsync(modelId, startTime, forThisCall, true, null);
             
             return result;
           }
@@ -265,9 +407,7 @@ class MoveoOne {
           );
           
           // Send latency data for error case
-          if (_calculateLatency) {
-            _sendLatencyDataAsync(modelId, startTime, false, 'parse_error');
-          }
+          _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'parse_error');
           
           return result;
         }
@@ -348,9 +488,7 @@ class MoveoOne {
       }
       
       // Send latency data for error responses
-      if (_calculateLatency) {
-        _sendLatencyDataAsync(modelId, startTime, false, 'http_error_${response.statusCode}');
-      }
+      _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'http_error_${response.statusCode}');
       
       return result;
 
@@ -359,13 +497,11 @@ class MoveoOne {
       final result = PredictionResult(
         success: false,
         status: 'timeout',
-        message: 'Request timed out after 5 seconds',
+        message: 'Request timed out after ${forThisCall.predictTimeoutMs} milliseconds',
       );
       
       // Send latency data for timeout
-      if (_calculateLatency) {
-        _sendLatencyDataAsync(modelId, startTime, false, 'timeout');
-      }
+      _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'timeout');
       
       return result;
     } catch (error) {
@@ -388,9 +524,7 @@ class MoveoOne {
       }
       
       // Send latency data for error
-      if (_calculateLatency) {
-        _sendLatencyDataAsync(modelId, startTime, false, 'network_error');
-      }
+      _sendLatencyDataAsync(modelId, startTime, forThisCall, false, 'network_error');
       
       return result;
     }
@@ -438,7 +572,7 @@ class MoveoOne {
   // Flush or record events
   void _flushOrRecord(bool isStopOrStart) {
     if (!_customPush) {
-      if (_buffer.length >= _maxThreshold || isStopOrStart) {
+      if (_buffer.length >= _values.maxBufferSize || isStopOrStart) {
         _flush();
       } else if (_flushTimer == null) {
         _setFlushTimeout();
@@ -466,9 +600,9 @@ class MoveoOne {
       final body = jsonEncode({"events": events});
 
       final response = await http.post(
-        Uri.parse(apiEndpoint),
+        Uri.parse(_eventServiceEndpoint),
         headers: {
-          'Authorization': _token,
+          'Authorization': _values.token,
           'Content-Type': 'application/json',
         },
         body: body,
@@ -487,7 +621,11 @@ class MoveoOne {
   // Set automatic flush timeout
   void _setFlushTimeout() {
     _log("Setting flush timeout");
-    _flushTimer = Timer(_flushInterval, () => _flush());
+    // The interval in effect now. A timer already running is left to fire.
+    _flushTimer = Timer(
+      Duration(milliseconds: _values.flushIntervalMs),
+      () => _flush(),
+    );
   }
 
   // Clear flush timeout
@@ -511,7 +649,18 @@ class MoveoOne {
   }
 
   // Send latency data asynchronously to Dolphin endpoint
-  void _sendLatencyDataAsync(String modelId, int startTime, bool success, String? errorType) {
+  void _sendLatencyDataAsync(
+    String modelId,
+    int startTime,
+    ForOnePredict forThisCall,
+    bool success,
+    String? errorType,
+  ) {
+    // Read as each predict call finishes, so a Remote Config that arrived
+    // meanwhile already counts.
+    if (!_values.latencyTrackingEnabled) {
+      return;
+    }
     // Run asynchronously without awaiting to not block the main response
     Future.microtask(() async {
       try {
@@ -523,15 +672,19 @@ class MoveoOne {
           'session_id': _sessionId,
           'client': 'flutter', // As specified in requirements
           'total_execution_time_ms': totalExecutionTime,
-          'latency_data': <String, dynamic>{}, // Empty for now as specified
+          // What this call ran under, as text holding whole numbers.
+          'latency_data': <String, dynamic>{
+            'predict_timeout_ms': '${forThisCall.predictTimeoutMs}',
+            'remote_config_version': '${forThisCall.remoteConfigVersion}',
+          },
         };
         
-        final uri = Uri.parse('${dolphinBaseUrl}/api/prediction-latency');
+        final uri = Uri.parse('$_dolphinBaseUrl/api/prediction-latency');
         
         final response = await http.post(
           uri,
           headers: {
-            'Authorization': _token,
+            'Authorization': forThisCall.token,
             'Content-Type': 'application/json',
           },
           body: jsonEncode(latencyData),
@@ -550,8 +703,15 @@ class MoveoOne {
 
   // Logging function
   void _log(String message) {
-    if (_logging) {
-      print("[$tag] $message");
+    if (_values.loggingEnabled) {
+      final line = "[$tag] $message";
+      final logSink = _logSink;
+      if (logSink != null) {
+        logSink(line);
+      } else {
+        // ignore: avoid_print
+        print(line);
+      }
     }
   }
 }

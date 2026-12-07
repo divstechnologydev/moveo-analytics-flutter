@@ -29,3 +29,17 @@ migrate_working_dir/
 .flutter-plugins
 .flutter-plugins-dependencies
 build/
+
+# Agent skills (installed locally via `npx skills`)
+.claude/skills/
+.agents/
+skills-lock.json
+
+# Local design notes
+GLOSSARY.md
+
+# Local specs and tickets
+.scratch/
+
+# Local design notes
+docs/
